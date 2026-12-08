@@ -40,13 +40,15 @@ export async function GET(
       models: liveRpc?.inner.modelRuntime,
     });
     const display = await displayForCwd(sm.getHeader()?.cwd ?? "");
-    const context = display.presentContext(attachTranscriptNotices(buildSessionContext(entries as never, before ?? leafId, {
+    const rawContext = attachTranscriptNotices(buildSessionContext(entries as never, before ?? leafId, {
       deferThinking,
       deferToolResultImages,
       tail,
       excludeLeaf: Boolean(before),
       sessionId: id,
-    }), transcriptNotices));
+    }), transcriptNotices);
+    await display.prepare(rawContext.messages);
+    const context = display.presentContext(rawContext);
 
     return NextResponse.json({ context, tail, before: before ?? null });
   } catch (error) {

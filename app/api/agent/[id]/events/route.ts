@@ -8,6 +8,11 @@ function sessionCwd(session: unknown): string {
   return typeof session.cwd === "string" ? session.cwd : "";
 }
 
+function streamingMessageOf(session: unknown): unknown {
+  if (typeof session !== "object" || session === null || !("streamingMessage" in session)) return undefined;
+  return session.streamingMessage;
+}
+
 export const dynamic = "force-dynamic";
 
 // GET /api/agent/[id]/events - SSE stream of agent events
@@ -42,6 +47,8 @@ export async function GET(
       }
       const display = await displayForCwd(cwd);
       if (display.isIdentity) return undefined;
+      // The reply in progress goes out first on connect; fetch its values before it does.
+      await display.prepare(streamingMessageOf(session));
       return createDisplayEventTransformer(display);
     } catch {
       return undefined;

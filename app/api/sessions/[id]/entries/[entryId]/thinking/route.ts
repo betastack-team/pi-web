@@ -29,6 +29,7 @@ export async function GET(
     }
 
     const display = await displayForCwd(readSessionHeader(filePath)?.cwd);
+    await display.prepare(block.thinking);
     const pair = display.presentTextPair(block.thinking);
     return NextResponse.json(
       pair.rawText === undefined

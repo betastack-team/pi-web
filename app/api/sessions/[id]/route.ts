@@ -74,12 +74,15 @@ export async function GET(
       models: liveRpc?.inner.modelRuntime,
     });
     const display = await displayForCwd(sm.getHeader()?.cwd ?? "");
-    const context = display.presentContext(attachTranscriptNotices(buildSessionContext(entries as never, leafId, {
+    const rawContext = attachTranscriptNotices(buildSessionContext(entries as never, leafId, {
       deferThinking,
       deferToolResultImages,
       tail,
       sessionId: id, // local: lazy URLs for historical tool-result images
-    }), transcriptNotices));
+    }), transcriptNotices);
+    const firstUserEntryForDisplay = entries.find((entry) => entry.type === "message" && entry.message.role === "user");
+    await display.prepare([rawContext.messages, firstUserEntryForDisplay?.type === "message" ? firstUserEntryForDisplay.message : null]);
+    const context = display.presentContext(rawContext);
     perf?.span("context");
     const totalActiveMs = computeSessionTotalActiveMs(entries);
     // Cumulative usage over ALL entries, including history compacted away —
