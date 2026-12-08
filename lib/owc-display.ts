@@ -1,13 +1,18 @@
 import { existsSync, readFileSync } from "node:fs";
-import { homedir } from "node:os";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import type { AgentEventLike } from "./agent-event-wire";
 import { OWC_TOKEN_SOURCE } from "./owc-tokens";
 
-/** Resolve-only view of a pi-owc vault. Display never calls tokenFor. */
+/** Resolve-only view of a vault. Display never calls tokenFor. */
 export interface OwcResolveVault {
   resolve(token: string): string | undefined;
+}
+
+/** The vault server as display sees it: values of the tokens it asks for, through the unlocked session. */
+interface RemoteVault {
+  stateDir: string;
+  detokenize(tokens: string[]): Promise<Record<string, string | null>>;
 }
 
 export interface TextPair {
@@ -16,6 +21,8 @@ export interface TextPair {
 }
 
 export interface OwcDisplay {
+  /** Fetches the values of the tokens in `value` that are not known yet. Await it before presenting. */
+  prepare(value: unknown): Promise<void>;
   presentMessage<T>(message: T): T;
   presentContext<T extends { messages: unknown[] }>(ctx: T): T;
   presentText(text: string): string;
@@ -29,6 +36,10 @@ const CLOSE_TOKEN = "⟧";
 const PARTIAL_TOKEN = /^⟦(?:[A-Z]{0,6}|[A-Z]{2,6}:(?:[0-9A-HJKMNP-TV-Z]{0,8})?)$/;
 const TOKEN_FLAGS = "gu";
 const VAULT_ID_RE = /^[0-9a-f]{32}$/i;
+// The server takes at most this many tokens in one detokenize call.
+const DETOKENIZE_BATCH = 500;
+// Values held in memory per project; the oldest go first.
+const CACHE_LIMIT = 10_000;
 
 const PATH_KEYS = new Set([
   "path",
@@ -46,21 +57,25 @@ const moduleDir = path.dirname(fileURLToPath(import.meta.url));
 const piWebDir = path.resolve(moduleDir, "..");
 const projectRoot = piWebDir;
 
+/** How one token shows; a streamed block keeps the first answer so the text already sent stays a prefix. */
+type Decisions = Map<string, string>;
+
 interface Engine {
-  text(value: string): string;
+  text(value: string, decided?: Decisions): string;
   input(value: unknown): unknown;
+  prepare(value: unknown): Promise<void>;
 }
 
 interface PiOwcApi {
-  detokenizeText(text: string, vault: OwcResolveVault): { text: string };
-  detokenizeInput(input: unknown, vault: OwcResolveVault): { input: unknown };
   findRoot(start: string): string;
-  openVault(root: string, opts?: { home?: string }): OwcResolveVault;
+  openRemote(root: string): RemoteVault;
+  readSession(stateDir: string): string | undefined;
 }
 
 interface StreamBuffer {
   raw: string;
   emitted: string;
+  decided: Decisions;
 }
 
 const warned = new Set<string>();
@@ -108,25 +123,15 @@ export function piOwcCandidates(): string[] {
 }
 
 function bindApi(
-  detokenizer: Record<string, unknown>,
-  vaultMod: Record<string, unknown>,
+  client: Record<string, unknown>,
+  rootEnv: Record<string, unknown>,
   project: Record<string, unknown>,
 ): PiOwcApi {
-  const detokenizeTextFn = callable(detokenizer.detokenizeText, "detokenizeText");
-  const detokenizeInputFn = callable(detokenizer.detokenizeInput, "detokenizeInput");
+  const openRemoteFn = callable(client.openRemote, "openRemote");
+  const readSessionFn = callable(client.readSession, "readSession");
+  const loadRootEnvFn = callable(rootEnv.loadRootEnv, "loadRootEnv");
   const findRootFn = callable(project.findRoot, "findRoot");
-  const openVaultFn = callable(vaultMod.openVault, "openVault");
   return {
-    detokenizeText(text, vault) {
-      const result = detokenizeTextFn(text, vault);
-      if (!isRecord(result) || typeof result.text !== "string") return { text };
-      return { text: result.text };
-    },
-    detokenizeInput(input, vault) {
-      const result = detokenizeInputFn(input, vault);
-      if (!isRecord(result) || !("input" in result)) return { input };
-      return { input: result.input };
-    },
     findRoot(start) {
       const root = findRootFn(start);
       if (typeof root !== "string" || root.length === 0) {
@@ -134,10 +139,16 @@ function bindApi(
       }
       return root;
     },
-    openVault(root, opts) {
-      const opened = openVaultFn(root, opts);
-      if (!isResolveVault(opened)) throw new Error("pi-owc openVault returned an unusable vault");
-      return opened;
+    openRemote(root) {
+      const remote = openRemoteFn(root, loadRootEnvFn(root, process.env));
+      if (!isRecord(remote) || typeof remote.stateDir !== "string" || typeof remote.detokenize !== "function") {
+        throw new Error("pi-owc openRemote returned an unusable client");
+      }
+      return remote as unknown as RemoteVault;
+    },
+    readSession(stateDir) {
+      const id = readSessionFn(stateDir);
+      return typeof id === "string" ? id : undefined;
     },
   };
 }
@@ -147,14 +158,14 @@ function loadPiOwc(): Promise<PiOwcApi | null> {
   // A miss must not latch. pi-owc may appear later, and warnOnce already limits the log.
   const pending: Promise<PiOwcApi | null> = (async () => {
     try {
-      const dir = piOwcCandidates().find((candidate) => existsSync(path.join(candidate, "lib", "detokenizer.js")));
+      const dir = piOwcCandidates().find((candidate) => existsSync(path.join(candidate, "lib", "vault-client.js")));
       if (!dir) throw new Error("pi-owc not found");
-      const [detokenizer, vaultMod, project] = await Promise.all([
-        importFile(path.join(dir, "lib", "detokenizer.js")),
-        importFile(path.join(dir, "lib", "vault.js")),
+      const [client, rootEnv, project] = await Promise.all([
+        importFile(path.join(dir, "lib", "vault-client.js")),
+        importFile(path.join(dir, "lib", "root-env.js")),
         importFile(path.join(dir, "lib", "project.js")),
       ]);
-      return bindApi(detokenizer, vaultMod, project);
+      return bindApi(client, rootEnv, project);
     } catch (error) {
       warnOnce("load", `[owc-display] pi-owc stayed unloaded (${errorMessage(error)})`);
       return null;
@@ -165,10 +176,6 @@ function loadPiOwc(): Promise<PiOwcApi | null> {
     if (api === null && loadPromise === pending) loadPromise = undefined;
   });
   return pending;
-}
-
-function vaultHome(): string {
-  return process.env.OWC_VAULT_HOME ?? path.join(homedir(), ".owc-vault");
 }
 
 function copyJson(value: unknown): unknown {
@@ -194,16 +201,27 @@ function sameValue(left: unknown, right: unknown): boolean {
   return false;
 }
 
-function detokenizeTextLocal(text: string, vault: OwcResolveVault): string {
-  const pattern = new RegExp(OWC_TOKEN_SOURCE, TOKEN_FLAGS);
-  return text.replace(pattern, (token) => vault.resolve(token) ?? token);
+function tokensOf(text: string): string[] {
+  return text.match(new RegExp(OWC_TOKEN_SOURCE, TOKEN_FLAGS)) ?? [];
 }
 
-function detokenizeInputLocal(input: unknown, vault: OwcResolveVault): unknown {
+function detokenizeTextLocal(text: string, resolve: (token: string) => string | undefined, decided?: Decisions): string {
+  const pattern = new RegExp(OWC_TOKEN_SOURCE, TOKEN_FLAGS);
+  return text.replace(pattern, (token) => {
+    const earlier = decided?.get(token);
+    if (earlier !== undefined) return earlier;
+    const shown = resolve(token) ?? token;
+    decided?.set(token, shown);
+    return shown;
+  });
+}
+
+/** Every string in `input` but path fields, which keep their tokens. */
+function walkInput(input: unknown, onText: (text: string) => string): unknown {
   function walk(node: unknown, key: string | undefined): unknown {
     if (typeof node === "string") {
       if (key !== undefined && PATH_KEYS.has(key)) return node;
-      return detokenizeTextLocal(node, vault);
+      return onText(node);
     }
     if (Array.isArray(node)) return node.map((item) => walk(item, key));
     if (isRecord(node)) {
@@ -216,19 +234,71 @@ function detokenizeInputLocal(input: unknown, vault: OwcResolveVault): unknown {
   return walk(input, undefined);
 }
 
-function engineFromVault(vault: OwcResolveVault): Engine {
+function tokensInValue(value: unknown): Set<string> {
+  const found = new Set<string>();
+  walkInput(value, (text) => {
+    for (const token of tokensOf(text)) found.add(token);
+    return text;
+  });
+  return found;
+}
+
+function engineFromResolver(resolve: (token: string) => string | undefined, prepare: Engine["prepare"]): Engine {
   return {
-    text: (value) => detokenizeTextLocal(value, vault),
-    input: (value) => detokenizeInputLocal(copyJson(value), vault),
+    text: (value, decided) => detokenizeTextLocal(value, resolve, decided),
+    input: (value) => walkInput(copyJson(value), (text) => detokenizeTextLocal(text, resolve)),
+    prepare,
   };
 }
 
-function engineFromApi(api: PiOwcApi, vault: OwcResolveVault): Engine {
-  return {
-    text: (value) => api.detokenizeText(value, vault).text,
-    input: (value) => api.detokenizeInput(copyJson(value), vault).input,
-  };
+const noPrepare: Engine["prepare"] = async () => {};
+
+/**
+ * Values the vault server gave this process, for the session a person unlocked. They are dropped when
+ * that session ends or changes, so locking the vault hides them again at the next prepare.
+ */
+class TokenCache {
+  private readonly values = new Map<string, string | null>();
+  private sessionId: string | undefined;
+
+  constructor(private readonly api: PiOwcApi, private readonly remote: RemoteVault, private readonly root: string) {}
+
+  resolve(token: string): string | undefined {
+    return this.values.get(token) ?? undefined;
+  }
+
+  async prepare(value: unknown): Promise<void> {
+    const session = this.api.readSession(this.remote.stateDir);
+    if (session !== this.sessionId) {
+      this.values.clear();
+      this.sessionId = session;
+    }
+    if (!session) return;
+    const missing = [...tokensInValue(value)].filter((token) => !this.values.has(token));
+    for (let index = 0; index < missing.length; index += DETOKENIZE_BATCH) {
+      let values: Record<string, string | null>;
+      try {
+        values = await this.remote.detokenize(missing.slice(index, index + DETOKENIZE_BATCH));
+      } catch (error) {
+        // A refused session or an unreachable server leaves the tokens showing; the next prepare retries.
+        warnOnce(`detokenize\0${this.root}`, `[owc-display] tokens stay hidden for ${this.root} (${errorMessage(error)})`);
+        return;
+      }
+      if (this.sessionId !== session) return;
+      for (const [token, raw] of Object.entries(values)) this.remember(token, typeof raw === "string" ? raw : null);
+    }
+  }
+
+  private remember(token: string, raw: string | null): void {
+    if (this.values.size >= CACHE_LIMIT) {
+      const oldest = this.values.keys().next().value;
+      if (oldest !== undefined) this.values.delete(oldest);
+    }
+    this.values.set(token, raw);
+  }
 }
+
+const engines = new WeakMap<OwcDisplay, Engine>();
 
 function createDisplay(engine: Engine, isIdentity: boolean): OwcDisplay {
   function presentTextPair(text: string): TextPair {
@@ -337,18 +407,22 @@ function createDisplay(engine: Engine, isIdentity: boolean): OwcDisplay {
     return { ...ctx, messages: next };
   }
 
-  return {
+  const display: OwcDisplay = {
+    prepare: (value) => engine.prepare(value),
     presentMessage,
     presentContext,
     presentText: (text) => presentTextPair(text).text,
     presentTextPair,
     isIdentity,
   };
+  engines.set(display, engine);
+  return display;
 }
 
 const identityEngine: Engine = {
   text: (value) => value,
   input: (value) => value,
+  prepare: noPrepare,
 };
 
 const identityDisplay = createDisplay(identityEngine, true);
@@ -359,7 +433,7 @@ const identityDisplay = createDisplay(identityEngine, true);
  */
 export function displayFromVault(vault: OwcResolveVault | null, _root?: string): OwcDisplay {
   if (!vault) return identityDisplay;
-  return createDisplay(engineFromVault(vault), false);
+  return createDisplay(engineFromResolver((token) => vault.resolve(token), noPrepare), false);
 }
 
 export function presentContentBlocks(display: OwcDisplay, content: unknown): unknown {
@@ -376,30 +450,17 @@ function readVaultId(root: string): string | undefined {
   return id.toLowerCase();
 }
 
-function vaultFilesReady(root: string, id: string, home: string): boolean {
-  const dir = path.join(home, id);
-  return existsSync(path.join(dir, "key")) && existsSync(path.join(dir, "entries.jsonl"));
-}
-
-// openVault creates vault-id, key, and entries.jsonl when any of them is missing.
-function openReadyVault(api: PiOwcApi, root: string): OwcResolveVault | undefined {
-  const id = readVaultId(root);
-  if (!id) return undefined;
-  const home = vaultHome();
-  if (!vaultFilesReady(root, id, home)) return undefined;
-  return api.openVault(root, { home });
-}
-
 function displayForRoot(api: PiOwcApi, root: string): OwcDisplay {
   const cached = displayByRoot.get(root);
   if (cached) return cached;
+  // A project that never ran a session has no vault-id; display does not create one.
+  if (!readVaultId(root)) {
+    warnOnce(root, `[owc-display] no vault for ${root}`);
+    return identityDisplay;
+  }
   try {
-    const vault = openReadyVault(api, root);
-    if (!vault) {
-      warnOnce(root, `[owc-display] no vault for ${root}`);
-      return identityDisplay;
-    }
-    const display = createDisplay(engineFromApi(api, vault), false);
+    const cache = new TokenCache(api, api.openRemote(root), root);
+    const display = createDisplay(engineFromResolver((token) => cache.resolve(token), (value) => cache.prepare(value)), false);
     displayByRoot.set(root, display);
     return display;
   } catch (error) {
@@ -439,10 +500,10 @@ export function heldSuffixLength(text: string): number {
   return suffix.length;
 }
 
-function committedText(display: OwcDisplay, raw: string): string {
+function committedText(engine: Engine, raw: string, decided: Decisions): string {
   const held = heldSuffixLength(raw);
   const committed = held === 0 ? raw : raw.slice(0, -held);
-  return display.presentText(committed);
+  return engine.text(committed, decided);
 }
 
 function assistantUpdate(event: AgentEventLike): Record<string, unknown> | undefined {
@@ -459,12 +520,20 @@ export function createDisplayEventTransformer(
   display: OwcDisplay,
 ): (event: AgentEventLike) => AgentEventLike | null {
   if (display.isIdentity) return (event) => event;
+  const engine = engines.get(display) ?? identityEngine;
 
   const buffers = new Map<number, StreamBuffer>();
 
+  // Values come from the cache without waiting. A result's tokens are fetched as it ends, so the
+  // reply that repeats them usually finds them; message_end shows the whole message again.
+  function prime(value: unknown): void {
+    void engine.prepare(value).catch(() => undefined);
+  }
+
   function seed(index: number, raw: string): string {
-    const emitted = committedText(display, raw);
-    buffers.set(index, { raw, emitted });
+    const decided: Decisions = new Map();
+    const emitted = committedText(engine, raw, decided);
+    buffers.set(index, { raw, emitted, decided });
     return emitted;
   }
 
@@ -498,9 +567,9 @@ export function createDisplayEventTransformer(
   function onDelta(event: AgentEventLike, update: Record<string, unknown>): AgentEventLike | null {
     if (typeof update.delta !== "string" || typeof update.contentIndex !== "number") return event;
     const index = update.contentIndex;
-    const buffer = buffers.get(index) ?? { raw: "", emitted: "" };
+    const buffer = buffers.get(index) ?? { raw: "", emitted: "", decided: new Map() };
     buffer.raw += update.delta;
-    const full = committedText(display, buffer.raw);
+    const full = committedText(engine, buffer.raw, buffer.decided);
     const piece = full.slice(buffer.emitted.length);
     buffer.emitted = full;
     buffers.set(index, buffer);
@@ -527,6 +596,7 @@ export function createDisplayEventTransformer(
 
     if (event.type === "message_end") {
       buffers.clear();
+      if ("message" in event) prime(event.message);
       if (!("message" in event)) return event;
       const message = display.presentMessage(event.message);
       if (message === event.message) return event;
@@ -546,6 +616,8 @@ export function createDisplayEventTransformer(
       if (kind === "text_end" || kind === "thinking_end") return onEnd(event, update);
       return event;
     }
+
+    if (event.type === "tool_execution_end") prime(event);
 
     if (event.type === "tool_execution_update") {
       const partial = event.partialResult;
